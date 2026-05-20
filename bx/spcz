@@ -1,0 +1,315 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <pthread.h>
+#include <math.h>
+#include <arm_neon.h>
+#include <sys/time.h>
+
+// ==================== 数据结构 ====================
+typedef struct {
+    int n;
+    float *data;
+} Matrix;
+
+// 水平划分线程参数
+typedef struct {
+    int k;
+    int start_row;
+    int end_row;
+    int n;
+    float *A;
+} HorizontalArg;
+
+// 垂直划分线程参数
+typedef struct {
+    int k;
+    int start_col;
+    int end_col;
+    int n;
+    float *A;
+} VerticalArg;
+
+// ==================== 工具函数 ====================
+double get_time_ms() {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return tv.tv_sec * 1000.0 + tv.tv_usec / 1000.0;
+}
+
+void init_matrix(Matrix *mat, int n, unsigned int seed) {
+    mat->n = n;
+    posix_memalign((void**)&mat->data, 64, n * n * sizeof(float));
+    
+    srand(seed);
+    for (int i = 0; i < n * n; i++) {
+        mat->data[i] = (float)(rand() % 100) / 10.0f + 1.0f;
+    }
+}
+
+void copy_matrix(Matrix *dest, Matrix *src) {
+    dest->n = src->n;
+    posix_memalign((void**)&dest->data, 64, src->n * src->n * sizeof(float));
+    memcpy(dest->data, src->data, src->n * src->n * sizeof(float));
+}
+
+void free_matrix(Matrix *mat) {
+    if (mat->data) {
+        free(mat->data);
+        mat->data = NULL;
+    }
+}
+
+
+// ==================== 1. 串行基准版本 ====================
+void gauss_serial(Matrix *mat) {
+    int n = mat->n;
+    float *A = mat->data;
+    
+    for (int k = 0; k < n - 1; k++) {
+        float pivot = A[k * n + k];
+        if (fabs(pivot) < 1e-8) continue;
+        
+        float pivot_inv = 1.0f / pivot;
+        
+        for (int i = k + 1; i < n; i++) {
+            float factor = A[i * n + k] * pivot_inv;
+            
+            for (int j = k + 1; j < n; j++) {
+                A[i * n + j] -= factor * A[k * n + j];
+            }
+            A[i * n + k] = 0.0f;
+        }
+    }
+}
+
+// ==================== 2. 串行NEON版本 ====================
+void gauss_serial_neon(Matrix *mat) {
+    int n = mat->n;
+    float *A = mat->data;
+    
+    for (int k = 0; k < n - 1; k++) {
+        float pivot = A[k * n + k];
+        if (fabs(pivot) < 1e-8) continue;
+        
+        float pivot_inv = 1.0f / pivot;
+        
+        for (int i = k + 1; i < n; i++) {
+            float factor = A[i * n + k] * pivot_inv;
+            
+            float32x4_t v_factor = vdupq_n_f32(factor);
+            int j;
+            
+            for (j = k + 1; j + 3 < n; j += 4) {
+                float32x4_t v_row_i = vld1q_f32(&A[i * n + j]);
+                float32x4_t v_row_k = vld1q_f32(&A[k * n + j]);
+                v_row_i = vsubq_f32(v_row_i, vmulq_f32(v_factor, v_row_k));
+                vst1q_f32(&A[i * n + j], v_row_i);
+            }
+            
+            for (; j < n; j++) {
+                A[i * n + j] -= factor * A[k * n + j];
+            }
+            A[i * n + k] = 0.0f;
+        }
+    }
+}
+
+// ==================== 3. 水平划分线程工作函数 ====================
+void *horizontal_worker(void *arg) {
+    HorizontalArg *ha = (HorizontalArg*)arg;
+    int k = ha->k;
+    int start = ha->start_row;
+    int end = ha->end_row;
+    int n = ha->n;
+    float *A = ha->A;
+    
+    float pivot = A[k * n + k];
+    if (fabs(pivot) < 1e-8) return NULL;
+    
+    float pivot_inv = 1.0f / pivot;
+    
+    for (int i = start; i < end; i++) {
+        float factor = A[i * n + k] * pivot_inv;
+        
+        float32x4_t v_factor = vdupq_n_f32(factor);
+        int j;
+        
+        for (j = k + 1; j + 3 < n; j += 4) {
+            float32x4_t v_row_i = vld1q_f32(&A[i * n + j]);
+            float32x4_t v_row_k = vld1q_f32(&A[k * n + j]);
+            v_row_i = vsubq_f32(v_row_i, vmulq_f32(v_factor, v_row_k));
+            vst1q_f32(&A[i * n + j], v_row_i);
+        }
+        for (; j < n; j++) {
+            A[i * n + j] -= factor * A[k * n + j];
+        }
+        A[i * n + k] = 0.0f;
+    }
+    return NULL;
+}
+
+// ==================== 4. 水平划分主函数 ====================
+void gauss_horizontal(Matrix *mat) {
+    int num_threads = 4;  // 固定4线程
+    int n = mat->n;
+    float *A = mat->data;
+    pthread_t threads[num_threads];
+    HorizontalArg args[num_threads];
+    
+    for (int k = 0; k < n - 1; k++) {
+        int remaining_rows = n - k - 1;
+        if (remaining_rows <= 0) break;
+        
+        int rows_per_thread = remaining_rows / num_threads;
+        int remainder = remaining_rows % num_threads;
+        int current_row = k + 1;
+        
+        for (int t = 0; t < num_threads; t++) {
+            args[t].k = k;
+            args[t].start_row = current_row;
+            int end_row = current_row + rows_per_thread + (t < remainder ? 1 : 0);
+            args[t].end_row = end_row;
+            args[t].n = n;
+            args[t].A = A;
+            
+            pthread_create(&threads[t], NULL, horizontal_worker, &args[t]);
+            current_row = end_row;
+        }
+        
+        for (int t = 0; t < num_threads; t++) {
+            pthread_join(threads[t], NULL);
+        }
+    }
+}
+
+// ==================== 5. 垂直划分策略 ====================
+void *vertical_worker(void *arg) {
+    VerticalArg *va = (VerticalArg*)arg;
+    int k = va->k;
+    int start_col = va->start_col;
+    int end_col = va->end_col;
+    int n = va->n;
+    float *A = va->A;
+    
+    float pivot = A[k * n + k];
+    if (fabs(pivot) < 1e-8) return NULL;
+    
+    float pivot_inv = 1.0f / pivot;
+    
+    float *factors = (float*)malloc((n - k - 1) * sizeof(float));
+    for (int i = k + 1; i < n; i++) {
+        factors[i - k - 1] = A[i * n + k] * pivot_inv;
+    }
+    
+    for (int col = start_col; col < end_col; col++) {
+        float pivot_val = A[k * n + col];
+        for (int i = k + 1; i < n; i++) {
+            A[i * n + col] -= factors[i - k - 1] * pivot_val;
+        }
+    }
+    
+    free(factors);
+    return NULL;
+}
+
+void gauss_vertical(Matrix *mat) {
+    int num_threads = 4;  // 固定4线程
+    int n = mat->n;
+    float *A = mat->data;
+    pthread_t threads[num_threads];
+    VerticalArg args[num_threads];
+    
+    for (int k = 0; k < n - 1; k++) {
+        int remaining_cols = n - k - 1;
+        if (remaining_cols <= 0) break;
+        
+        int cols_per_thread = remaining_cols / num_threads;
+        int remainder = remaining_cols % num_threads;
+        int current_col = k + 1;
+        
+        for (int t = 0; t < num_threads; t++) {
+            args[t].k = k;
+            args[t].start_col = current_col;
+            int end_col = current_col + cols_per_thread + (t < remainder ? 1 : 0);
+            args[t].end_col = end_col;
+            args[t].n = n;
+            args[t].A = A;
+            
+            pthread_create(&threads[t], NULL, vertical_worker, &args[t]);
+            current_col = end_col;
+        }
+        
+        for (int t = 0; t < num_threads; t++) {
+            pthread_join(threads[t], NULL);
+        }
+        
+        for (int i = k + 1; i < n; i++) {
+            A[i * n + k] = 0.0f;
+        }
+    }
+}
+
+// ==================== 主函数 ====================
+int main(int argc, char *argv[]) {
+    // 固定参数：矩阵大小1024，线程数4
+    int n = 1024;
+    int num_threads = 4;
+    
+    printf("\n========================================\n");
+    printf("矩阵的水平垂直划分\n");
+    printf("========================================\n");
+    printf("Matrix size: %d x %d \n", n, n);
+    printf("Number of threads: %d \n", num_threads);
+    
+    // 创建原始矩阵
+    Matrix original;
+    init_matrix(&original, n, 12345);
+    
+    
+    // 1. 串行版本
+    Matrix mat_serial;
+    copy_matrix(&mat_serial, &original);
+    double start = get_time_ms();
+    gauss_serial(&mat_serial);
+    double serial_time = get_time_ms() - start;
+    free_matrix(&mat_serial);
+    
+    // 2. 串行NEON版本
+    Matrix mat_neon;
+    copy_matrix(&mat_neon, &original);
+    start = get_time_ms();
+    gauss_serial_neon(&mat_neon);
+    double neon_time = get_time_ms() - start;
+    free_matrix(&mat_neon);
+    
+    // 3. 水平划分
+    Matrix mat_horizontal;
+    copy_matrix(&mat_horizontal, &original);
+    start = get_time_ms();
+    gauss_horizontal(&mat_horizontal);
+    double horizontal_time = get_time_ms() - start;
+    free_matrix(&mat_horizontal);
+    
+    // 4. 垂直划分
+    Matrix mat_vertical;
+    copy_matrix(&mat_vertical, &original);
+    start = get_time_ms();
+    gauss_vertical(&mat_vertical);
+    double vertical_time = get_time_ms() - start;
+    free_matrix(&mat_vertical);
+    
+    // 清理
+    free_matrix(&original);
+    
+    // 性能总结
+    printf("\n========================================\n");
+    printf("Performance Summary\n");
+    printf("========================================\n");
+    printf("simplegauss:        %.2f ms\n", serial_time);
+    printf("Horizontal (4T):    %.2f ms (%.2fx)\n", horizontal_time, serial_time / horizontal_time);
+    printf("Vertical (4T):      %.2f ms (%.2fx)\n", vertical_time, serial_time / vertical_time);
+
+    
+    return 0;
+}

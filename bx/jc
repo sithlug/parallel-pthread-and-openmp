@@ -1,0 +1,196 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <pthread.h>
+#include <omp.h>
+#include <sys/time.h>
+
+// 矩阵结构体
+typedef struct {
+    int n;
+    float *data;
+} Matrix;
+
+// 初始化矩阵
+void init_matrix(Matrix *mat, int n, unsigned int seed) {
+    mat->n = n;
+    posix_memalign((void**)&mat->data, 64, n * n * sizeof(float));
+    
+    srand(seed);
+    for (int i = 0; i < n * n; i++) {
+        mat->data[i] = (float)(rand() % 100) / 10.0f + 1.0f;
+    }
+}
+
+void copy_matrix(Matrix *dest, Matrix *src) {
+    dest->n = src->n;
+    posix_memalign((void**)&dest->data, 64, src->n * src->n * sizeof(float));
+    memcpy(dest->data, src->data, src->n * src->n * sizeof(float));
+}
+
+void free_matrix(Matrix *mat) {
+    if (mat->data) {
+        free(mat->data);
+        mat->data = NULL;
+    }
+}
+
+double get_time_ms() {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return tv.tv_sec * 1000.0 + tv.tv_usec / 1000.0;
+}
+
+// ========== 串行版本 ==========
+void gauss_serial_baseline(Matrix *mat) {
+    int n = mat->n;
+    float *A = mat->data;
+    
+    for (int k = 0; k < n - 1; k++) {
+        float pivot = A[k * n + k];
+        if (fabs(pivot) < 1e-8) continue;
+        
+        for (int i = k + 1; i < n; i++) {
+            float factor = A[i * n + k] / pivot;
+            for (int j = k + 1; j < n; j++) {
+                A[i * n + j] -= factor * A[k * n + j];
+            }
+            A[i * n + k] = 0.0f;
+        }
+    }
+}
+
+// ========== Pthread 版本 ==========
+typedef struct {
+    int k;
+    int start_row;
+    int end_row;
+    int n;
+    float *A;
+} PthreadArg;
+
+void *pthread_worker(void *arg) {
+    PthreadArg *ta = (PthreadArg*)arg;
+    int k = ta->k;
+    int start = ta->start_row;
+    int end = ta->end_row;
+    int n = ta->n;
+    float *A = ta->A;
+    
+    float pivot = A[k * n + k];
+    if (fabs(pivot) < 1e-8) return NULL;
+    
+    for (int i = start; i < end; i++) {
+        float factor = A[i * n + k] / pivot;
+        for (int j = k + 1; j < n; j++) {
+            A[i * n + j] -= factor * A[k * n + j];
+        }
+        A[i * n + k] = 0.0f;
+    }
+    return NULL;
+}
+
+void gauss_pthread(Matrix *mat, int num_threads) {
+    if (num_threads <= 1) {
+        gauss_serial_baseline(mat);
+        return;
+    }
+    
+    int n = mat->n;
+    float *A = mat->data;
+    pthread_t threads[num_threads];
+    PthreadArg args[num_threads];
+    
+    for (int k = 0; k < n - 1; k++) {
+        int remaining_rows = n - k - 1;
+        if (remaining_rows <= 0) break;
+        
+        int rows_per_thread = remaining_rows / num_threads;
+        int remainder = remaining_rows % num_threads;
+        int current_row = k + 1;
+        
+        for (int t = 0; t < num_threads; t++) {
+            args[t].k = k;
+            args[t].start_row = current_row;
+            args[t].end_row = current_row + rows_per_thread + (t < remainder ? 1 : 0);
+            args[t].n = n;
+            args[t].A = A;
+            
+            pthread_create(&threads[t], NULL, pthread_worker, &args[t]);
+            current_row = args[t].end_row;
+        }
+        
+        for (int t = 0; t < num_threads; t++) {
+            pthread_join(threads[t], NULL);
+        }
+    }
+}
+
+// ========== OpenMP 版本 ==========
+void gauss_openmp(Matrix *mat, int num_threads) {
+    int n = mat->n;
+    float *A = mat->data;
+    
+    omp_set_num_threads(num_threads);
+    
+    for (int k = 0; k < n - 1; k++) {
+        float pivot = A[k * n + k];
+        if (fabs(pivot) < 1e-8) continue;
+        
+        #pragma omp parallel for
+        for (int i = k + 1; i < n; i++) {
+            float factor = A[i * n + k] / pivot;
+            for (int j = k + 1; j < n; j++) {
+                A[i * n + j] -= factor * A[k * n + j];
+            }
+            A[i * n + k] = 0.0f;
+        }
+    }
+}
+
+// ========== 主函数 ==========
+int main(int argc, char *argv[]) {
+    int n = 1024;
+    int num_threads = 8;
+    
+    printf("\n========================================\n");
+    printf("基础pthread和openmp- No NEON\n");
+    printf("========================================\n");
+    printf("矩阵大小: %d\n", n);
+    printf("Threads: %d\n", num_threads);
+    
+    Matrix original;
+    init_matrix(&original, n, 12345);
+    
+    // 串行版本
+    Matrix mat_serial;
+    copy_matrix(&mat_serial, &original);
+    double start = get_time_ms();
+    gauss_serial_baseline(&mat_serial);
+    double serial_time = get_time_ms() - start;
+    printf("\nSerial: %.2f ms\n", serial_time);
+    free_matrix(&mat_serial);
+    
+    // Pthread版本
+    Matrix mat_pthread;
+    copy_matrix(&mat_pthread, &original);
+    start = get_time_ms();
+    gauss_pthread(&mat_pthread, num_threads);
+    double pthread_time = get_time_ms() - start;
+    printf("Pthread (%dT): %.2f ms (%.2fx)\n", num_threads, pthread_time, serial_time / pthread_time);
+    free_matrix(&mat_pthread);
+    
+    // OpenMP版本
+    Matrix mat_openmp;
+    copy_matrix(&mat_openmp, &original);
+    start = get_time_ms();
+    gauss_openmp(&mat_openmp, num_threads);
+    double openmp_time = get_time_ms() - start;
+    printf("OpenMP (%dT): %.2f ms (%.2fx)\n", num_threads, openmp_time, serial_time / openmp_time);
+    free_matrix(&mat_openmp);
+    
+    free_matrix(&original);
+    
+    return 0;
+}

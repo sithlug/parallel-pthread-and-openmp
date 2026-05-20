@@ -1,0 +1,244 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <pthread.h>
+#include <math.h>
+#include <arm_neon.h>
+#include <sys/time.h>
+
+// ==================== 数据结构 ====================
+typedef struct {
+    int n;
+    float *data;
+} Matrix;
+
+// Cache优化线程参数
+typedef struct {
+    int k;
+    int start_row;
+    int end_row;
+    int n;
+    float *A;
+    int block_size;
+} CacheArg;
+
+// ==================== 工具函数 ====================
+double get_time_ms() {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return tv.tv_sec * 1000.0 + tv.tv_usec / 1000.0;
+}
+
+void init_matrix(Matrix *mat, int n, unsigned int seed) {
+    mat->n = n;
+    posix_memalign((void**)&mat->data, 64, n * n * sizeof(float));
+    
+    srand(seed);
+    for (int i = 0; i < n * n; i++) {
+        mat->data[i] = (float)(rand() % 100) / 10.0f + 1.0f;
+    }
+}
+
+void copy_matrix(Matrix *dest, Matrix *src) {
+    dest->n = src->n;
+    posix_memalign((void**)&dest->data, 64, src->n * src->n * sizeof(float));
+    memcpy(dest->data, src->data, src->n * src->n * sizeof(float));
+}
+
+void free_matrix(Matrix *mat) {
+    if (mat->data) {
+        free(mat->data);
+        mat->data = NULL;
+    }
+}
+
+// ==================== 1. 串行基准版本 ====================
+void gauss_serial(Matrix *mat) {
+    int n = mat->n;
+    float *A = mat->data;
+    
+    for (int k = 0; k < n - 1; k++) {
+        float pivot = A[k * n + k];
+        if (fabs(pivot) < 1e-8) continue;
+        
+        float pivot_inv = 1.0f / pivot;
+        
+        for (int i = k + 1; i < n; i++) {
+            float factor = A[i * n + k] * pivot_inv;
+            
+            for (int j = k + 1; j < n; j++) {
+                A[i * n + j] -= factor * A[k * n + j];
+            }
+            A[i * n + k] = 0.0f;
+        }
+    }
+}
+
+// ==================== 2. 串行NEON版本 ====================
+void gauss_serial_neon(Matrix *mat) {
+    int n = mat->n;
+    float *A = mat->data;
+    
+    for (int k = 0; k < n - 1; k++) {
+        float pivot = A[k * n + k];
+        if (fabs(pivot) < 1e-8) continue;
+        
+        float pivot_inv = 1.0f / pivot;
+        
+        for (int i = k + 1; i < n; i++) {
+            float factor = A[i * n + k] * pivot_inv;
+            
+            float32x4_t v_factor = vdupq_n_f32(factor);
+            int j;
+            
+            for (j = k + 1; j + 3 < n; j += 4) {
+                float32x4_t v_row_i = vld1q_f32(&A[i * n + j]);
+                float32x4_t v_row_k = vld1q_f32(&A[k * n + j]);
+                v_row_i = vsubq_f32(v_row_i, vmulq_f32(v_factor, v_row_k));
+                vst1q_f32(&A[i * n + j], v_row_i);
+            }
+            
+            for (; j < n; j++) {
+                A[i * n + j] -= factor * A[k * n + j];
+            }
+            A[i * n + k] = 0.0f;
+        }
+    }
+}
+
+// ==================== 3. Cache优化线程工作函数 ====================
+void *cache_worker(void *arg) {
+    CacheArg *ca = (CacheArg*)arg;
+    int k = ca->k;
+    int start = ca->start_row;
+    int end = ca->end_row;
+    int n = ca->n;
+    float *A = ca->A;
+    int block_size = ca->block_size;
+    
+    float pivot = A[k * n + k];
+    if (fabs(pivot) < 1e-8) return NULL;
+    
+    float pivot_inv = 1.0f / pivot;
+    
+    // 分块处理，提高cache命中率
+    for (int block_start = k + 1; block_start < n; block_start += block_size) {
+        int block_end = (block_start + block_size < n) ? block_start + block_size : n;
+        
+        for (int i = start; i < end; i++) {
+            float factor = A[i * n + k] * pivot_inv;
+            
+            for (int j = block_start; j < block_end; j++) {
+                A[i * n + j] -= factor * A[k * n + j];
+            }
+        }
+    }
+    
+    for (int i = start; i < end; i++) {
+        A[i * n + k] = 0.0f;
+    }
+    
+    return NULL;
+}
+
+// ==================== 4. Cache优化主函数 ====================
+void gauss_cache_optimized(Matrix *mat, int block_size) {
+    int num_threads = 4;  // 固定4线程
+    int n = mat->n;
+    float *A = mat->data;
+    pthread_t threads[num_threads];
+    CacheArg args[num_threads];
+    
+    for (int k = 0; k < n - 1; k++) {
+        int remaining_rows = n - k - 1;
+        if (remaining_rows <= 0) break;
+        
+        int rows_per_thread = remaining_rows / num_threads;
+        int remainder = remaining_rows % num_threads;
+        int current_row = k + 1;
+        
+        for (int t = 0; t < num_threads; t++) {
+            args[t].k = k;
+            args[t].start_row = current_row;
+            int end_row = current_row + rows_per_thread + (t < remainder ? 1 : 0);
+            args[t].end_row = end_row;
+            args[t].n = n;
+            args[t].A = A;
+            args[t].block_size = block_size;
+            
+            pthread_create(&threads[t], NULL, cache_worker, &args[t]);
+            current_row = end_row;
+        }
+        
+        for (int t = 0; t < num_threads; t++) {
+            pthread_join(threads[t], NULL);
+        }
+    }
+}
+
+// ==================== 主函数 ====================
+int main(int argc, char *argv[]) {
+    // 固定参数：矩阵大小1024，线程数4
+    int n = 1024;
+    int num_threads = 4;
+    
+    printf("\n========================================\n");
+    printf("cache优化\n");
+    printf("========================================\n");
+    printf("Matrix size: %d x %d \n", n, n);
+    printf("Number of threads: %d \n", num_threads);
+    
+    // 创建原始矩阵
+    Matrix original;
+    init_matrix(&original, n, 12345);
+    
+    
+    // 1. 串行版本
+    Matrix mat_serial;
+    copy_matrix(&mat_serial, &original);
+    double start = get_time_ms();
+    gauss_serial(&mat_serial);
+    double serial_time = get_time_ms() - start;
+    free_matrix(&mat_serial);
+    
+    // 2. 串行NEON版本
+    Matrix mat_neon;
+    copy_matrix(&mat_neon, &original);
+    start = get_time_ms();
+    gauss_serial_neon(&mat_neon);
+    double neon_time = get_time_ms() - start;
+    free_matrix(&mat_neon);
+    
+    // 3. Cache优化版本（不同块大小）
+    int block_sizes[] = {32, 64, 128, 256};
+    double best_time = serial_time;
+    int best_block = 0;
+    
+    for (int i = 0; i < 4; i++) {
+        Matrix mat_cache;
+        copy_matrix(&mat_cache, &original);
+        start = get_time_ms();
+        gauss_cache_optimized(&mat_cache, block_sizes[i]);
+        double cache_time = get_time_ms() - start;
+        
+        char name[50];
+        snprintf(name, sizeof(name), "Cache优化 (block=%d)", block_sizes[i]);
+        printf("%-35s %10.2f %10.2f\n", name, cache_time, serial_time / cache_time);
+        free_matrix(&mat_cache);
+        
+        if (cache_time < best_time) {
+            best_time = cache_time;
+            best_block = block_sizes[i];
+        }
+    }
+    
+    // 清理
+    free_matrix(&original);
+    
+    // 性能总结
+    printf("Performance Summary\n");
+    printf("simplegauss:        %.2f ms\n", serial_time);
+    printf("Best Cache Block:   %d (%.2f ms, %.2fx)\n", best_block, best_time, serial_time / best_time);
+    
+    return 0;
+}
